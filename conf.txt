@@ -1,0 +1,17 @@
+# SchemSync broker — key=value (lines starting with # are ignored).
+# Environment variables override these values when set (e.g. SCHEMSYNC_PORT).
+
+# HTTP / WebSocket bind address
+host=0.0.0.0
+
+# TCP port for the API and WebSocket
+port=8756
+
+# Shared secret; must match broker.api-key in the Minecraft plugin config
+api_key=change-me-in-production
+
+# Root folder for stored data (schematics and backups live under it)
+data_dir=data
+
+# Hours between full schematic zip backups under <data_dir>/backups
+backup_hours=12
