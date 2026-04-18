@@ -1,0 +1,18 @@
+# SchemSync Broker — copy this to conf.txt and fill in your values.
+# Inline comments are supported.
+
+# Address to bind on. 0.0.0.0 listens on all interfaces.
+host=0.0.0.0
+
+# TCP port the broker listens on.
+port=8756
+
+# Shared secret. All clients and pool operations require this key.
+# Change this before exposing the server to a network.
+api_key=change-me-in-production
+
+# Root folder for schematics and backups (relative to app.py, or absolute).
+data_dir=data
+
+# How often (in hours) to create a zip backup of all schematics. Minimum 1.
+backup_hours=12

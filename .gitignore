@@ -1,0 +1,27 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+venv/
+env/
+*.egg-info/
+
+# Runtime data (schematics, backups)
+data/
+
+# Local config (contains api_key — never commit)
+conf.txt
+
+# Claude Code
+.claude/settings.local.json
+.claude/todos/
+
+# IDE
+.idea/
+.vscode/
+*.iml
+
+# OS
+.DS_Store
+Thumbs.db

@@ -1,22 +1,37 @@
 """
-SchemSync broker: stores schematics, exposes HTTP + WebSocket for Paper plugin sync,
-optional webhooks from the plugin, and scheduled backups.
+SchemSync broker: stores schematics in named pools, exposes HTTP + WebSocket for
+Paper plugin sync, optional webhooks from the plugin, and scheduled backups.
 
 Configuration: conf.txt next to this file (or path from SCHEMSYNC_CONF).
 Precedence for each setting: environment variable > conf.txt > built-in default.
+
+Pool model
+----------
+A "pool" is a named group of clients that share the same schematic set.
+Pools are created automatically on first use (any authenticated request).
+Schematics are stored under  data/schematics/<pool>/...
+Backups are written to        data/backups/<pool>/schematics-YYYYMMDD-HHMMSS.zip
+WebSocket connections are scoped to a single pool; broadcasts only reach that pool.
 """
 from __future__ import annotations
 
 import asyncio
 import os
+import re
 import time
 import zipfile
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Annotated, Optional
 
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, Response
+
+# ---------------------------------------------------------------------------
+# Configuration
+# ---------------------------------------------------------------------------
+
+_POOL_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 
 def _strip_inline_comment(value: str) -> str:
@@ -30,12 +45,9 @@ def _load_conf_txt(path: Path) -> dict[str, str]:
     out: dict[str, str] = {}
     if not path.is_file():
         return out
-    text = path.read_text(encoding="utf-8")
-    for raw_line in text.splitlines():
+    for raw_line in path.read_text(encoding="utf-8").splitlines():
         line = raw_line.strip()
-        if not line or line.startswith("#"):
-            continue
-        if "=" not in line:
+        if not line or line.startswith("#") or "=" not in line:
             continue
         key, _, rest = line.partition("=")
         key = key.strip().lower()
@@ -108,17 +120,26 @@ def load_settings() -> BrokerSettings:
 
 SETTINGS = load_settings()
 DATA_DIR = SETTINGS.data_dir
-SCHEMATICS_DIR = DATA_DIR / "schematics"
-BACKUPS_DIR = DATA_DIR / "backups"
+SCHEMATICS_ROOT = DATA_DIR / "schematics"
+BACKUPS_ROOT = DATA_DIR / "backups"
 API_KEY = SETTINGS.api_key
 BACKUP_INTERVAL_HOURS = SETTINGS.backup_hours
 
+# ---------------------------------------------------------------------------
+# Auth & path helpers
+# ---------------------------------------------------------------------------
 
 def require_api_key(x_api_key: Annotated[Optional[str], Header()] = None) -> None:
     if not API_KEY:
         return
     if not x_api_key or x_api_key != API_KEY:
         raise HTTPException(status_code=401, detail="Invalid or missing X-API-Key")
+
+
+def validate_pool(pool: str) -> str:
+    if not _POOL_RE.match(pool):
+        raise HTTPException(status_code=400, detail="Pool name must be 1–64 alphanumeric/hyphen/underscore characters")
+    return pool
 
 
 def safe_relative_path(raw: str) -> Path:
@@ -129,106 +150,139 @@ def safe_relative_path(raw: str) -> Path:
     return Path(p)
 
 
-app = FastAPI(title="SchemSync Broker", version="1.0.0")
-_ws_clients: set[WebSocket] = set()
+def pool_schematics_dir(pool: str) -> Path:
+    d = SCHEMATICS_ROOT / pool
+    d.mkdir(parents=True, exist_ok=True)
+    return d
 
 
-async def broadcast_schematic(path: str) -> None:
-    msg = {"event": "schematic_updated", "path": path.replace("\\", "/")}
-    dead: list[WebSocket] = []
-    for ws in list(_ws_clients):
-        try:
-            await ws.send_json(msg)
-        except Exception:
-            dead.append(ws)
-    for ws in dead:
-        _ws_clients.discard(ws)
-
-
-async def broadcast_repo_resync() -> None:
-    """Tell all game servers to run a full broker pull (e.g. after git sync uploaded many files)."""
-    msg = {"event": "repo_resync"}
-    dead: list[WebSocket] = []
-    for ws in list(_ws_clients):
-        try:
-            await ws.send_json(msg)
-        except Exception:
-            dead.append(ws)
-    for ws in dead:
-        _ws_clients.discard(ws)
+def pool_backups_dir(pool: str) -> Path:
+    d = BACKUPS_ROOT / pool
+    d.mkdir(parents=True, exist_ok=True)
+    return d
 
 
 def _mtime_ms(path: Path) -> int:
     return int(path.stat().st_mtime * 1000)
 
+# ---------------------------------------------------------------------------
+# FastAPI app + WebSocket state
+# ---------------------------------------------------------------------------
+
+app = FastAPI(title="SchemSync Broker", version="2.0.0")
+
+# pool name → set of connected WebSocket clients
+_ws_pools: dict[str, set[WebSocket]] = {}
+
+
+def _pool_clients(pool: str) -> set[WebSocket]:
+    if pool not in _ws_pools:
+        _ws_pools[pool] = set()
+    return _ws_pools[pool]
+
+
+async def _broadcast(pool: str, msg: dict) -> None:
+    clients = _pool_clients(pool)
+    dead: list[WebSocket] = []
+    for ws in list(clients):
+        try:
+            await ws.send_json(msg)
+        except Exception:
+            dead.append(ws)
+    for ws in dead:
+        clients.discard(ws)
+
+
+async def broadcast_schematic(pool: str, path: str) -> None:
+    await _broadcast(pool, {"event": "schematic_updated", "path": path.replace("\\", "/")})
+
+
+async def broadcast_repo_resync(pool: str) -> None:
+    await _broadcast(pool, {"event": "repo_resync"})
+
+# ---------------------------------------------------------------------------
+# Startup / backup loop
+# ---------------------------------------------------------------------------
 
 @app.on_event("startup")
 async def startup() -> None:
-    SCHEMATICS_DIR.mkdir(parents=True, exist_ok=True)
-    BACKUPS_DIR.mkdir(parents=True, exist_ok=True)
+    SCHEMATICS_ROOT.mkdir(parents=True, exist_ok=True)
+    BACKUPS_ROOT.mkdir(parents=True, exist_ok=True)
     asyncio.create_task(backup_loop())
 
 
 async def backup_loop() -> None:
     while True:
+        await asyncio.sleep(max(3600.0, BACKUP_INTERVAL_HOURS * 3600.0))
         try:
             ts = time.strftime("%Y%m%d-%H%M%S")
-            out = BACKUPS_DIR / f"schematics-{ts}.zip"
-            with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zf:
-                if SCHEMATICS_DIR.is_dir():
-                    for f in SCHEMATICS_DIR.rglob("*"):
+            if not SCHEMATICS_ROOT.is_dir():
+                continue
+            for pool_dir in SCHEMATICS_ROOT.iterdir():
+                if not pool_dir.is_dir():
+                    continue
+                pool = pool_dir.name
+                out = pool_backups_dir(pool) / f"schematics-{ts}.zip"
+                with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zf:
+                    for f in pool_dir.rglob("*"):
                         if f.is_file():
-                            arc = f.relative_to(SCHEMATICS_DIR).as_posix()
-                            zf.write(f, arcname=arc)
+                            zf.write(f, arcname=f.relative_to(pool_dir).as_posix())
         except Exception:
             pass
-        await asyncio.sleep(max(3600.0, BACKUP_INTERVAL_HOURS * 3600.0))
 
+# ---------------------------------------------------------------------------
+# Endpoints
+# ---------------------------------------------------------------------------
 
 @app.get("/health")
 def health() -> dict:
-    return {"ok": True, "conf": str(SETTINGS.conf_path)}
+    pools = [d.name for d in SCHEMATICS_ROOT.iterdir() if d.is_dir()] if SCHEMATICS_ROOT.is_dir() else []
+    return {"ok": True, "conf": str(SETTINGS.conf_path), "pools": sorted(pools)}
 
 
-@app.get("/v1/list", dependencies=[Depends(require_api_key)])
-def list_schematics() -> list:
+@app.get("/v1/{pool}/list", dependencies=[Depends(require_api_key)])
+def list_schematics(pool: str) -> list:
+    validate_pool(pool)
+    schematics_dir = pool_schematics_dir(pool)
     items: list[dict] = []
-    if SCHEMATICS_DIR.is_dir():
-        for f in SCHEMATICS_DIR.rglob("*"):
-            if f.is_file():
-                rel = f.relative_to(SCHEMATICS_DIR).as_posix()
-                items.append({"path": rel, "mtime_ms": _mtime_ms(f), "size": f.stat().st_size})
+    for f in schematics_dir.rglob("*"):
+        if f.is_file():
+            rel = f.relative_to(schematics_dir).as_posix()
+            items.append({"path": rel, "mtime_ms": _mtime_ms(f), "size": f.stat().st_size})
     return items
 
 
-@app.get("/v1/file/{full_path:path}", dependencies=[Depends(require_api_key)])
-def get_file(full_path: str) -> FileResponse:
+@app.get("/v1/{pool}/file/{full_path:path}", dependencies=[Depends(require_api_key)])
+def get_file(pool: str, full_path: str) -> FileResponse:
+    validate_pool(pool)
+    schematics_dir = pool_schematics_dir(pool)
     rel = safe_relative_path(full_path)
-    target = (SCHEMATICS_DIR / rel).resolve()
-    if not str(target).startswith(str(SCHEMATICS_DIR.resolve())) or not target.is_file():
+    target = (schematics_dir / rel).resolve()
+    if not str(target).startswith(str(schematics_dir.resolve())) or not target.is_file():
         raise HTTPException(status_code=404, detail="Not found")
-    ms = _mtime_ms(target)
     return FileResponse(
         target,
         media_type="application/octet-stream",
-        headers={"X-Mtime-Ms": str(ms)},
+        headers={"X-Mtime-Ms": str(_mtime_ms(target))},
     )
 
 
-@app.post("/v1/upload", dependencies=[Depends(require_api_key)])
+@app.post("/v1/{pool}/upload", dependencies=[Depends(require_api_key)])
 async def upload(
+    pool: str,
     path: Annotated[str, Form()],
     file: Annotated[UploadFile, File()],
     x_client_mtime_ms: Annotated[Optional[str], Header()] = None,
     x_skip_ws_broadcast: Annotated[Optional[str], Header()] = None,
 ) -> dict:
+    validate_pool(pool)
+    schematics_dir = pool_schematics_dir(pool)
     rel = safe_relative_path(path)
-    dest = (SCHEMATICS_DIR / rel).resolve()
-    if not str(dest).startswith(str(SCHEMATICS_DIR.resolve())):
+    dest = (schematics_dir / rel).resolve()
+    if not str(dest).startswith(str(schematics_dir.resolve())):
         raise HTTPException(status_code=400, detail="Invalid path")
     dest.parent.mkdir(parents=True, exist_ok=True)
-    data = await file.read()
-    dest.write_bytes(data)
+    dest.write_bytes(await file.read())
     if x_client_mtime_ms:
         try:
             ms = int(x_client_mtime_ms) / 1000.0
@@ -237,44 +291,48 @@ async def upload(
             pass
     p = rel.as_posix()
     if x_skip_ws_broadcast != "1":
-        await broadcast_schematic(p)
-    return {"ok": True, "path": p}
+        await broadcast_schematic(pool, p)
+    return {"ok": True, "pool": pool, "path": p}
 
 
-@app.post("/v1/notify/repo-resync", dependencies=[Depends(require_api_key)])
-async def notify_repo_resync() -> dict:
-    """After bulk uploads (e.g. post-git), broadcast once so all servers run a full broker sync."""
-    await broadcast_repo_resync()
-    return {"ok": True}
+@app.post("/v1/{pool}/notify/repo-resync", dependencies=[Depends(require_api_key)])
+async def notify_repo_resync(pool: str) -> dict:
+    validate_pool(pool)
+    pool_schematics_dir(pool)  # ensure pool dir exists
+    await broadcast_repo_resync(pool)
+    return {"ok": True, "pool": pool}
 
 
-@app.post("/v1/hook/plugin", dependencies=[Depends(require_api_key)])
-async def hook_plugin(body: dict) -> Response:
-    """Optional: plugin notifies that something changed locally (broadcast to other subscribers)."""
+@app.post("/v1/{pool}/hook/plugin", dependencies=[Depends(require_api_key)])
+async def hook_plugin(pool: str, body: dict) -> Response:
+    validate_pool(pool)
     path = str(body.get("path", "")).replace("\\", "/")
     if path:
-        await broadcast_schematic(path)
+        await broadcast_schematic(pool, path)
     return Response(status_code=204)
 
 
-@app.websocket("/v1/ws")
-async def websocket_endpoint(ws: WebSocket) -> None:
+@app.websocket("/v1/{pool}/ws")
+async def websocket_endpoint(pool: str, ws: WebSocket) -> None:
+    if not _POOL_RE.match(pool):
+        await ws.close(code=4400)
+        return
     token = ws.query_params.get("token")
     if API_KEY and token != API_KEY:
         await ws.close(code=4401)
         return
     await ws.accept()
-    _ws_clients.add(ws)
+    clients = _pool_clients(pool)
+    clients.add(ws)
     try:
         while True:
             await ws.receive_text()
     except WebSocketDisconnect:
         pass
     finally:
-        _ws_clients.discard(ws)
+        clients.discard(ws)
 
 
 if __name__ == "__main__":
     import uvicorn
-
     uvicorn.run("app:app", host=SETTINGS.host, port=SETTINGS.port, reload=False)
