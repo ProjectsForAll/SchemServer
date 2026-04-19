@@ -41,6 +41,8 @@ Open `conf.txt` and set at minimum:
 
 Every setting can also be set via environment variable (`SCHEMSYNC_HOST`, `SCHEMSYNC_PORT`, `SCHEMSYNC_API_KEY`, `SCHEMSYNC_DATA`, `SCHEMSYNC_BACKUP_HOURS`). Environment variables take priority over `conf.txt`.
 
+To use a config file at a custom path, set `SCHEMSYNC_CONF=/path/to/conf.txt`.
+
 **3. Start the broker**
 
 ```bash
@@ -78,11 +80,11 @@ All `/v1/` endpoints require the `X-API-Key` header matching the configured `api
 |---|---|---|
 | `GET` | `/health` | Status check. Returns config path and list of existing pools. No auth required. |
 | `GET` | `/v1/{pool}/list` | List all schematics in a pool (path, size, last-modified). |
-| `GET` | `/v1/{pool}/file/{path}` | Download a schematic file. |
-| `POST` | `/v1/{pool}/upload` | Upload or overwrite a schematic. Multipart form: `path` + `file`. |
+| `GET` | `/v1/{pool}/file/{path}` | Download a schematic file. Response includes `X-Mtime-Ms` header (ms since epoch). |
+| `POST` | `/v1/{pool}/upload` | Upload or overwrite a schematic. Multipart form: `path` + `file`. Optional headers: `X-Client-Mtime-Ms` (preserve source mtime), `X-Skip-Ws-Broadcast: 1` (suppress WS notification). |
 | `POST` | `/v1/{pool}/notify/repo-resync` | Tell all connected clients in the pool to do a full re-sync. |
-| `POST` | `/v1/{pool}/hook/plugin` | Plugin webhook: notifies connected clients that a file changed. |
-| `WS` | `/v1/{pool}/ws?token=KEY` | WebSocket for real-time change notifications. |
+| `POST` | `/v1/{pool}/hook/plugin` | Plugin webhook: JSON body `{"path": "..."}`, notifies connected clients that a file changed. |
+| `WS` | `/v1/{pool}/ws?token=KEY` | WebSocket for real-time change notifications. Closes with code `4400` on invalid pool name, `4401` on bad token. |
 
 ### WebSocket events
 
