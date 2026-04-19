@@ -1,5 +1,5 @@
 """
-SchemSync broker: stores schematics in named pools, exposes HTTP + WebSocket for
+SyncServer broker: stores schematics in named pools, exposes HTTP + WebSocket for
 Paper plugin sync, optional webhooks from the plugin, and scheduled backups.
 
 Configuration: conf.txt next to this file (or path from SCHEMSYNC_CONF).
@@ -169,7 +169,7 @@ def _mtime_ms(path: Path) -> int:
 # FastAPI app + WebSocket state
 # ---------------------------------------------------------------------------
 
-app = FastAPI(title="SchemSync Broker", version="2.0.0")
+app = FastAPI(title="SyncServer", version="2.0.0")
 
 # pool name → set of connected WebSocket clients
 _ws_pools: dict[str, set[WebSocket]] = {}

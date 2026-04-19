@@ -1,4 +1,4 @@
-# SchemSync Broker
+# SyncServer
 
 A lightweight server that keeps Minecraft schematics in sync across multiple game servers. Each group of servers that should share the same schematics connects to a named **pool** on this broker.
 

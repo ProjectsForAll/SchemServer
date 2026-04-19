@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-SchemServer (SchemSync Broker) is a FastAPI/Uvicorn HTTP+WebSocket server for synchronizing Minecraft schematics across game servers. Clients are grouped into named **pools** (e.g. `practice`, `build-team`); each pool has its own isolated schematic storage, WebSocket broadcast channel, and backup stream.
+SyncServer is a FastAPI/Uvicorn HTTP+WebSocket server for synchronizing Minecraft schematics across game servers. Clients are grouped into named **pools** (e.g. `practice`, `build-team`); each pool has its own isolated schematic storage, WebSocket broadcast channel, and backup stream.
 
 ## Running
 

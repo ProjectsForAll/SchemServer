@@ -1,4 +1,4 @@
-# SchemSync Broker — copy this to conf.txt and fill in your values.
+# SyncServer — copy this to conf.txt and fill in your values.
 # Inline comments are supported.
 
 # Address to bind on. 0.0.0.0 listens on all interfaces.
